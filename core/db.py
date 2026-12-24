@@ -17,14 +17,25 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = PROJECT_ROOT / "schema.sql"
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "regmap.db"
 
-# Thai tone marks (mai ek, mai tho, mai tri, mai chattawa)
+# Thai Unicode character classes for normalization
+_THAI_CONSONANTS = "\u0e01-\u0e2e"
+_THAI_UPPER_LOWER_VOWELS = "\u0e31\u0e34-\u0e3a\u0e47"
 _THAI_TONE_MARKS = "\u0e48\u0e49\u0e4a\u0e4b"
-_DECOMPOSED_SARA_AM_RE = re.compile(f"\u0e4d([{_THAI_TONE_MARKS}]?)\u0e32")
-_TONE_BEFORE_NIKHAHIT_RE = re.compile(f"([{_THAI_TONE_MARKS}])\u0e4d\u0e32")
+_THAI_COMBINING = "\u0e31\u0e34-\u0e3a\u0e47-\u0e4e"
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]")
+_DECOMPOSED_SARA_AM_RE = re.compile(f"\u0e4d\\s*([{_THAI_TONE_MARKS}]?)\\s*\u0e32")
+_TONE_BEFORE_NIKHAHIT_RE = re.compile(f"([{_THAI_TONE_MARKS}])\\s*\u0e4d\\s*\u0e32")
+_SWAPPED_TONE_VOWEL_RE = re.compile(
+    f"([{_THAI_TONE_MARKS}])([{_THAI_UPPER_LOWER_VOWELS}])"
+)
+_SPACE_BEFORE_COMBINING_RE = re.compile(
+    f"([{_THAI_CONSONANTS}])[ \t]+([{_THAI_COMBINING}\u0e33])"
+)
+_DUPLICATE_COMBINING_RE = re.compile(f"([{_THAI_COMBINING}])\\1+")
 
 
 def normalize_thai_text(text: str | None) -> str:
-    """Normalize Thai text, including sara-am decomposition and whitespace.
+    """Normalize Thai text, including sara-am decomposition, combining marks, and whitespace.
 
     Ensures decomposed sequences such as nikhahit + sara aa (ํ + า) are unified
     into sara-am (ำ) so Thai search and parsing behave consistently.
@@ -32,12 +43,19 @@ def normalize_thai_text(text: str | None) -> str:
     if not text:
         return ""
     normalized = unicodedata.normalize("NFC", text)
+    normalized = normalized.replace("\u00a0", " ")
     # Remove invisible zero-width characters commonly copied from PDFs/Word docs
-    normalized = normalized.replace("\u200b", "").replace("\ufeff", "")
+    normalized = _ZERO_WIDTH_RE.sub("", normalized)
     # Normalize tone mark + nikhahit + sara aa -> tone mark + sara am
     normalized = _TONE_BEFORE_NIKHAHIT_RE.sub("\\1\u0e33", normalized)
     # Normalize nikhahit + optional tone mark + sara aa -> optional tone mark + sara am
     normalized = _DECOMPOSED_SARA_AM_RE.sub("\\1\u0e33", normalized)
+    # Fix tone marks placed before upper/lower Thai vowels
+    normalized = _SWAPPED_TONE_VOWEL_RE.sub("\\2\\1", normalized)
+    # Remove stray spaces inserted between consonants and combining marks
+    normalized = _SPACE_BEFORE_COMBINING_RE.sub("\\1\\2", normalized)
+    # Collapse duplicated consecutive combining marks
+    normalized = _DUPLICATE_COMBINING_RE.sub("\\1", normalized)
     # Collapse excess spaces while preserving intentional newlines
     normalized = re.sub(r"[ \t]+", " ", normalized).strip()
     return normalized
@@ -169,6 +187,12 @@ def supersede_and_insert_document(
     return new_doc_id
 
 
+def _extract_flow_code(flow_id: str) -> str | None:
+    """Extract base flow code prefix (e.g. 'FLW-IR-01' from 'FLW-IR-01-v2.0')."""
+    m = re.match(r"^(.+?)-v\d+(?:\.\d+)*$", flow_id.strip(), re.I)
+    return m.group(1) if m else None
+
+
 def supersede_and_insert_flow(
     conn: sqlite3.Connection,
     flow_data: dict[str, Any],
@@ -176,19 +200,35 @@ def supersede_and_insert_flow(
 ) -> str:
     """Insert a new process flow version using strict Immutable Versioning.
 
-    Existing ACTIVE flows with the same flow_name are marked SUPERSEDED rather
-    than overwritten, with an audit log recorded.
+    Existing ACTIVE flows with the same flow_name OR matching base flow code
+    prefix (e.g., FLW-IR-01-v1.0 when inserting FLW-IR-01-v2.0) are marked
+    SUPERSEDED rather than overwritten, with an audit log recorded.
     """
     flow_name = normalize_thai_text(flow_data["flow_name"])
     new_flow_id = flow_data["flow_id"]
     new_status = flow_data.get("status", "ACTIVE")
+    flow_code = flow_data.get("flow_code") or _extract_flow_code(new_flow_id)
 
     if new_status == "ACTIVE":
-        active_rows = conn.execute(
-            "SELECT flow_id, version FROM process_flows WHERE flow_name = ? AND status = 'ACTIVE'",
-            (flow_name,),
-        ).fetchall()
+        if flow_code:
+            active_rows = conn.execute(
+                """
+                SELECT flow_id, version FROM process_flows
+                WHERE status = 'ACTIVE' AND (flow_name = ? OR flow_id LIKE ?)
+                """,
+                (flow_name, f"{flow_code}-v%"),
+            ).fetchall()
+        else:
+            active_rows = conn.execute(
+                "SELECT flow_id, version FROM process_flows WHERE flow_name = ? AND status = 'ACTIVE'",
+                (flow_name,),
+            ).fetchall()
+
+        seen_ids: set[str] = set()
         for row in active_rows:
+            if row["flow_id"] in seen_ids:
+                continue
+            seen_ids.add(row["flow_id"])
             conn.execute(
                 "UPDATE process_flows SET status = 'SUPERSEDED' WHERE flow_id = ?",
                 (row["flow_id"],),
@@ -225,6 +265,296 @@ def supersede_and_insert_flow(
     return new_flow_id
 
 
+def save_verified_policy(
+    doc_code: str,
+    title: str,
+    domain: str,
+    doc_type: str,
+    version: str,
+    clauses: list[dict[str, Any]],
+    owner_unit: str | None = None,
+    effective_date: str | None = None,
+    next_review_date: str | None = None,
+    actor: str = "Compliance Officer",
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Persist a human-verified policy document and its clauses using Immutable Versioning.
+
+    Marks any existing ACTIVE document sharing `doc_code` as SUPERSEDED (logging
+    SUPERSEDE_VERSION), inserts the new ACTIVE document + clauses, and writes an
+    INGEST_POLICY audit log entry.
+    """
+    clean_code = doc_code.strip().upper()
+    clean_version = version.strip().lstrip("vV")
+    clean_title = normalize_thai_text(title)
+    clean_domain = domain.strip()
+    clean_doc_type = doc_type.strip().upper()
+
+    if not clean_code:
+        raise ValueError("doc_code is required.")
+    if not clean_title:
+        raise ValueError("Policy title is required.")
+    if not clean_version:
+        raise ValueError("Policy version is required.")
+    if clean_doc_type not in ("POLICY", "STANDARD", "PROCEDURE", "GUIDELINE"):
+        raise ValueError(f"Invalid doc_type: {clean_doc_type}")
+
+    valid_clauses = [
+        c for c in clauses if normalize_thai_text(str(c.get("clause_text") or ""))
+    ]
+    if not valid_clauses:
+        raise ValueError("At least one non-empty policy clause is required.")
+
+    new_doc_id = f"{clean_code}-v{clean_version}"
+
+    with get_connection(db_path) as conn:
+        exists = conn.execute(
+            "SELECT doc_id, status FROM documents WHERE doc_id = ?",
+            (new_doc_id,),
+        ).fetchone()
+        if exists is not None:
+            raise ValueError(
+                f"Document version '{new_doc_id}' already exists (status={exists['status']}). "
+                "Immutable Versioning forbids overwriting existing versions — please increment the version."
+            )
+
+        prev_active = [
+            row["doc_id"]
+            for row in conn.execute(
+                "SELECT doc_id FROM documents WHERE doc_code = ? AND status = 'ACTIVE'",
+                (clean_code,),
+            ).fetchall()
+        ]
+
+        supersede_and_insert_document(
+            conn,
+            {
+                "doc_id": new_doc_id,
+                "doc_code": clean_code,
+                "title": clean_title,
+                "domain": clean_domain or "InfoSec",
+                "doc_type": clean_doc_type,
+                "version": clean_version,
+                "status": "ACTIVE",
+                "owner_unit": (owner_unit or "").strip() or None,
+                "effective_date": (effective_date or "").strip() or None,
+                "next_review_date": (next_review_date or "").strip() or None,
+            },
+            actor=actor,
+        )
+
+        used_clause_ids: set[str] = set()
+        for idx, clause in enumerate(valid_clauses, start=1):
+            c_num = normalize_thai_text(str(clause.get("clause_number") or str(idx)))
+            safe_num = re.sub(r"[^A-Za-z0-9.]+", "_", c_num).strip("_") or f"{idx:02d}"
+            candidate_id = f"{new_doc_id}-C{safe_num}"
+            if candidate_id in used_clause_ids:
+                candidate_id = f"{new_doc_id}-C{safe_num}-{idx:02d}"
+            used_clause_ids.add(candidate_id)
+
+            raw_page = clause.get("page_number")
+            try:
+                page_num = int(raw_page) if raw_page not in (None, "") else 1
+            except (TypeError, ValueError):
+                page_num = 1
+
+            conn.execute(
+                """
+                INSERT INTO policy_clauses (
+                    clause_id, doc_id, parent_section, clause_number,
+                    clause_text, page_number, keywords
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    candidate_id,
+                    new_doc_id,
+                    normalize_thai_text(str(clause.get("parent_section") or "")) or None,
+                    c_num,
+                    normalize_thai_text(str(clause.get("clause_text") or "")),
+                    page_num,
+                    normalize_thai_text(str(clause.get("keywords") or "")) or None,
+                ),
+            )
+
+        superseded_note = (
+            f" (superseded {', '.join(prev_active)})" if prev_active else " (initial version)"
+        )
+        log_audit_event(
+            conn,
+            entity_type="DOCUMENT",
+            entity_id=new_doc_id,
+            action="INGEST_POLICY",
+            actor=actor,
+            change_summary=(
+                f"Ingested verified policy {new_doc_id} ({clean_domain}) with "
+                f"{len(valid_clauses)} clause(s){superseded_note}."
+            ),
+        )
+
+    return {
+        "doc_id": new_doc_id,
+        "doc_code": clean_code,
+        "version": clean_version,
+        "clause_count": len(valid_clauses),
+        "superseded_doc_ids": prev_active,
+    }
+
+
+def save_verified_flow(
+    flow_code: str,
+    doc_id: str,
+    flow_name: str,
+    version: str,
+    mermaid_code: str,
+    steps: list[dict[str, Any]],
+    source_image_bytes: bytes | None = None,
+    source_image_path: str | None = None,
+    actor: str = "Compliance Officer",
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Persist a human-verified process flowchart and its steps using Immutable Versioning.
+
+    Marks any existing ACTIVE flow with the same `flow_code` prefix or `flow_name`
+    as SUPERSEDED (logging SUPERSEDE_VERSION), inserts the new ACTIVE flow + steps,
+    and writes an INGEST_FLOW audit log entry.
+    """
+    clean_code = flow_code.strip().upper()
+    clean_version = version.strip().lstrip("vV")
+    clean_name = normalize_thai_text(flow_name)
+    clean_mermaid = mermaid_code.strip()
+
+    if not clean_code:
+        raise ValueError("flow_code is required.")
+    if not clean_name:
+        raise ValueError("flow_name is required.")
+    if not clean_version:
+        raise ValueError("Flow version is required.")
+    if not clean_mermaid:
+        raise ValueError("Mermaid diagram code is required.")
+
+    new_flow_id = f"{clean_code}-v{clean_version}"
+
+    saved_image_rel_path = source_image_path
+    if source_image_bytes and not saved_image_rel_path:
+        db_dir = Path(db_path).resolve().parent
+        assets_dir = db_dir / "flow_assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        safe_fname = re.sub(r"[^A-Za-z0-9._-]", "_", new_flow_id) + ".png"
+        asset_file = assets_dir / safe_fname
+        asset_file.write_bytes(source_image_bytes)
+        try:
+            saved_image_rel_path = str(asset_file.relative_to(PROJECT_ROOT))
+        except ValueError:
+            saved_image_rel_path = str(asset_file)
+
+    valid_steps = [
+        s for s in steps if normalize_thai_text(str(s.get("action_desc") or ""))
+    ]
+
+    with get_connection(db_path) as conn:
+        parent_doc = conn.execute(
+            "SELECT doc_id FROM documents WHERE doc_id = ?",
+            (doc_id,),
+        ).fetchone()
+        if parent_doc is None:
+            raise ValueError(f"Parent document '{doc_id}' not found in documents table.")
+
+        exists = conn.execute(
+            "SELECT flow_id, status FROM process_flows WHERE flow_id = ?",
+            (new_flow_id,),
+        ).fetchone()
+        if exists is not None:
+            raise ValueError(
+                f"Flow version '{new_flow_id}' already exists (status={exists['status']}). "
+                "Immutable Versioning forbids overwriting existing versions — please increment the version."
+            )
+
+        prev_active = [
+            row["flow_id"]
+            for row in conn.execute(
+                """
+                SELECT flow_id FROM process_flows
+                WHERE status = 'ACTIVE' AND (flow_name = ? OR flow_id LIKE ?)
+                """,
+                (clean_name, f"{clean_code}-v%"),
+            ).fetchall()
+        ]
+
+        supersede_and_insert_flow(
+            conn,
+            {
+                "flow_id": new_flow_id,
+                "flow_code": clean_code,
+                "doc_id": doc_id,
+                "flow_name": clean_name,
+                "mermaid_code": clean_mermaid,
+                "source_image_path": saved_image_rel_path,
+                "version": clean_version,
+                "status": "ACTIVE",
+            },
+            actor=actor,
+        )
+
+        # Fetch valid clause_ids for FK safety on linked_clause_id
+        known_clauses = {
+            row["clause_id"]
+            for row in conn.execute("SELECT clause_id FROM policy_clauses").fetchall()
+        }
+
+        for idx, step in enumerate(valid_steps, start=1):
+            try:
+                order_val = int(step.get("step_order") or idx)
+            except (TypeError, ValueError):
+                order_val = idx
+
+            step_id = f"{new_flow_id}-S{idx:02d}"
+            raw_linked = str(step.get("linked_clause_id") or "").strip()
+            linked_clause = raw_linked if raw_linked in known_clauses else None
+
+            conn.execute(
+                """
+                INSERT INTO flow_steps (
+                    step_id, flow_id, step_order, actor_role, action_desc,
+                    sla_timeframe, decision_condition, linked_clause_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    step_id,
+                    new_flow_id,
+                    order_val,
+                    normalize_thai_text(str(step.get("actor_role") or "")) or None,
+                    normalize_thai_text(str(step.get("action_desc") or "")),
+                    normalize_thai_text(str(step.get("sla_timeframe") or "")) or None,
+                    normalize_thai_text(str(step.get("decision_condition") or "")) or None,
+                    linked_clause,
+                ),
+            )
+
+        superseded_note = (
+            f" (superseded {', '.join(prev_active)})" if prev_active else " (initial version)"
+        )
+        log_audit_event(
+            conn,
+            entity_type="FLOW",
+            entity_id=new_flow_id,
+            action="INGEST_FLOW",
+            actor=actor,
+            change_summary=(
+                f"Ingested verified flowchart {new_flow_id} linked to {doc_id} "
+                f"with {len(valid_steps)} step(s){superseded_note}."
+            ),
+        )
+
+    return {
+        "flow_id": new_flow_id,
+        "flow_code": clean_code,
+        "version": clean_version,
+        "step_count": len(valid_steps),
+        "superseded_flow_ids": prev_active,
+        "source_image_path": saved_image_rel_path,
+    }
+
+
 def get_database_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any]:
     """Return high-level counts and metadata for the sidebar and dashboard."""
     with get_connection(db_path) as conn:
@@ -244,6 +574,9 @@ def get_database_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any
         ).fetchone()[0]
         active_flows = conn.execute(
             "SELECT COUNT(*) FROM process_flows WHERE status = 'ACTIVE'"
+        ).fetchone()[0]
+        superseded_flows = conn.execute(
+            "SELECT COUNT(*) FROM process_flows WHERE status = 'SUPERSEDED'"
         ).fetchone()[0]
         flow_steps = conn.execute(
             """
@@ -268,6 +601,7 @@ def get_database_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any
         "superseded_documents": superseded_docs,
         "active_clauses": active_clauses,
         "active_flows": active_flows,
+        "superseded_flows": superseded_flows,
         "flow_steps": flow_steps,
         "reg_sources": reg_sources,
         "obligations": obligations,
