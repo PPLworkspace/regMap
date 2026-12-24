@@ -797,24 +797,9 @@ def render_pdf_flowchart_page(
 
 def validate_local_vlm_url(base_url: str) -> str:
     """Enforce local-first policy: only allow localhost or private LAN VLM endpoints."""
-    parsed = urllib.parse.urlparse(base_url.strip())
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("Local VLM endpoint must use http:// or https://.")
-    host = (parsed.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1", "host.docker.internal", "ollama"):
-        return base_url.strip().rstrip("/")
+    from core.llm_client import validate_local_endpoint_url
 
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_loopback or ip.is_private:
-            return base_url.strip().rstrip("/")
-    except ValueError:
-        pass
-
-    raise ValueError(
-        f"Blocked external VLM endpoint '{base_url}'. RegMap enforces local-first privacy: "
-        "only localhost or private LAN endpoints (e.g., http://localhost:11434/v1) are permitted."
-    )
+    return validate_local_endpoint_url(base_url)
 
 
 def _extract_json_payload(raw_text: str) -> dict[str, Any]:

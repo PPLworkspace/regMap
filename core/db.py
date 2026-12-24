@@ -773,6 +773,7 @@ def get_compliance_mappings(
     gap_statuses: list[str] | None = None,
     verified_filter: str | None = None,
     target_type: str | None = None,
+    reg_source_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch denormalized compliance mappings joined with regulations, clauses, and flow steps."""
     query = """
@@ -783,6 +784,8 @@ def get_compliance_mappings(
             rs.authority,
             rs.ref_number AS reg_ref_number,
             rs.title AS reg_title,
+            rs.published_date AS reg_published_date,
+            rs.effective_date AS reg_effective_date,
             rs.compliance_deadline,
             ro.section_ref,
             ro.obligation_text,
@@ -841,6 +844,10 @@ def get_compliance_mappings(
     if authority and authority != "All":
         query += " AND rs.authority = ?"
         params.append(authority)
+
+    if reg_source_id and reg_source_id != "All":
+        query += " AND rs.reg_source_id = ?"
+        params.append(reg_source_id)
 
     if gap_statuses:
         placeholders = ",".join("?" for _ in gap_statuses)
@@ -964,3 +971,304 @@ def get_audit_logs(
             (limit,),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def get_reg_sources(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+    """Fetch all regulatory sources with obligation and mapping counts."""
+    query = """
+        SELECT
+            rs.*,
+            (SELECT COUNT(*) FROM reg_obligations ro WHERE ro.reg_source_id = rs.reg_source_id) AS obligation_count,
+            (
+                SELECT COUNT(*)
+                FROM compliance_mappings m
+                JOIN reg_obligations ro ON m.obligation_id = ro.obligation_id
+                WHERE ro.reg_source_id = rs.reg_source_id
+            ) AS mapping_count
+        FROM reg_sources rs
+        ORDER BY rs.compliance_deadline ASC, rs.reg_source_id DESC
+    """
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_reg_obligations(
+    db_path: Path | str = DEFAULT_DB_PATH,
+    reg_source_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch regulatory obligations optionally filtered by reg_source_id."""
+    query = """
+        SELECT
+            ro.*,
+            rs.authority,
+            rs.ref_number AS reg_ref_number,
+            rs.title AS reg_title,
+            rs.published_date AS reg_published_date,
+            rs.effective_date AS reg_effective_date,
+            rs.compliance_deadline
+        FROM reg_obligations ro
+        JOIN reg_sources rs ON ro.reg_source_id = rs.reg_source_id
+    """
+    params: list[Any] = []
+    if reg_source_id:
+        query += " WHERE ro.reg_source_id = ?"
+        params.append(reg_source_id)
+    query += " ORDER BY ro.obligation_id ASC"
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(query, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+def save_reg_source_and_obligations(
+    reg_source_id: str,
+    authority: str,
+    title: str,
+    obligations: list[dict[str, Any]],
+    ref_number: str | None = None,
+    published_date: str | None = None,
+    effective_date: str | None = None,
+    compliance_deadline: str | None = None,
+    actor: str = "Compliance Officer",
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Save a verified regulatory source and its structured obligations into SQLite.
+
+    Strictly follows schema.sql `reg_sources` and `reg_obligations` constraints.
+    """
+    clean_id = re.sub(r"[^A-Za-z0-9._-]+", "-", (reg_source_id or "").strip().upper()).strip("-")
+    clean_authority = normalize_thai_text(authority)
+    clean_title = normalize_thai_text(title)
+
+    if not clean_id:
+        raise ValueError("reg_source_id is required.")
+    if not clean_authority:
+        raise ValueError("Regulatory authority is required.")
+    if not clean_title:
+        raise ValueError("Regulatory title is required.")
+
+    valid_obs = [
+        o for o in obligations if normalize_thai_text(str(o.get("obligation_text") or ""))
+    ]
+    if not valid_obs:
+        raise ValueError("At least one non-empty regulatory obligation is required.")
+
+    saved_ob_ids: list[str] = []
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO reg_sources (
+                reg_source_id, authority, ref_number, title,
+                published_date, effective_date, compliance_deadline
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(reg_source_id) DO UPDATE SET
+                authority = excluded.authority,
+                ref_number = excluded.ref_number,
+                title = excluded.title,
+                published_date = excluded.published_date,
+                effective_date = excluded.effective_date,
+                compliance_deadline = excluded.compliance_deadline
+            """,
+            (
+                clean_id,
+                clean_authority,
+                normalize_thai_text(ref_number) or None,
+                clean_title,
+                (published_date or "").strip() or None,
+                (effective_date or "").strip() or None,
+                (compliance_deadline or "").strip() or None,
+            ),
+        )
+
+        used_ids: set[str] = set()
+        for idx, ob in enumerate(valid_obs, start=1):
+            raw_ob_id = str(ob.get("obligation_id") or "").strip().upper()
+            ob_id = raw_ob_id or f"{clean_id}-OB{idx:02d}"
+            if ob_id in used_ids:
+                ob_id = f"{clean_id}-OB{idx:02d}-{len(used_ids) + 1}"
+            used_ids.add(ob_id)
+
+            req_level = str(ob.get("requirement_level") or "MANDATORY").strip().upper()
+            if req_level not in ("MANDATORY", "RECOMMENDED"):
+                req_level = "MANDATORY"
+
+            conn.execute(
+                """
+                INSERT INTO reg_obligations (
+                    obligation_id, reg_source_id, section_ref, obligation_text,
+                    requirement_level, expected_sla, domain_tag
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(obligation_id) DO UPDATE SET
+                    section_ref = excluded.section_ref,
+                    obligation_text = excluded.obligation_text,
+                    requirement_level = excluded.requirement_level,
+                    expected_sla = excluded.expected_sla,
+                    domain_tag = excluded.domain_tag
+                """,
+                (
+                    ob_id,
+                    clean_id,
+                    normalize_thai_text(str(ob.get("section_ref") or f"ข้อ {idx}")) or None,
+                    normalize_thai_text(str(ob.get("obligation_text") or "")),
+                    req_level,
+                    normalize_thai_text(str(ob.get("expected_sla") or "")) or None,
+                    normalize_thai_text(str(ob.get("domain_tag") or "")) or None,
+                ),
+            )
+            saved_ob_ids.append(ob_id)
+
+        log_audit_event(
+            conn,
+            entity_type="REG_SOURCE",
+            entity_id=clean_id,
+            action="INGEST_REGULATION",
+            actor=actor,
+            change_summary=(
+                f"Saved regulatory source {clean_id} ({clean_authority}) "
+                f"with {len(saved_ob_ids)} obligation(s)."
+            ),
+        )
+
+    return {
+        "reg_source_id": clean_id,
+        "authority": clean_authority,
+        "obligation_count": len(saved_ob_ids),
+        "obligation_ids": saved_ob_ids,
+    }
+
+
+VALID_TARGET_TYPES = frozenset({"CLAUSE", "FLOW_STEP", "NONE"})
+VALID_GAP_STATUSES = frozenset(
+    {
+        "COMPLIANT",
+        "PARTIAL_GAP_TEXT",
+        "PARTIAL_GAP_FLOW",
+        "MISSING_NEW_SECTION",
+        "MISSING_NEW_POLICY",
+    }
+)
+
+
+def save_compliance_mappings_batch(
+    mappings: list[dict[str, Any]],
+    actor: str = "Compliance Officer",
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Persist AI-generated or edited Dual-Check gap analysis mappings into SQLite.
+
+    Enforces `human_verified = 0` on every saved mapping so all AI-generated gaps
+    require explicit officer verification before counting toward Verified Compliance.
+    """
+    if not mappings:
+        raise ValueError("At least one compliance mapping record is required.")
+
+    saved_ids: list[str] = []
+    with get_connection(db_path) as conn:
+        known_clauses = {
+            r["clause_id"]
+            for r in conn.execute("SELECT clause_id FROM policy_clauses").fetchall()
+        }
+        known_steps = {
+            r["step_id"]
+            for r in conn.execute("SELECT step_id FROM flow_steps").fetchall()
+        }
+        known_obs = {
+            r["obligation_id"]
+            for r in conn.execute("SELECT obligation_id FROM reg_obligations").fetchall()
+        }
+
+        for idx, item in enumerate(mappings, start=1):
+            ob_id = str(item.get("obligation_id") or "").strip()
+            if ob_id not in known_obs:
+                raise ValueError(f"Unknown obligation_id '{ob_id}' in compliance mapping batch.")
+
+            target_type = str(item.get("target_type") or "NONE").strip().upper()
+            if target_type not in VALID_TARGET_TYPES:
+                target_type = "NONE"
+
+            raw_target_id = str(item.get("target_id") or "").strip() or None
+            if target_type == "CLAUSE" and raw_target_id not in known_clauses:
+                target_type = "NONE"
+                raw_target_id = None
+            elif target_type == "FLOW_STEP" and raw_target_id not in known_steps:
+                target_type = "NONE"
+                raw_target_id = None
+            elif target_type == "NONE":
+                raw_target_id = None
+
+            gap_status = str(item.get("gap_status") or "MISSING_NEW_SECTION").strip().upper()
+            if gap_status not in VALID_GAP_STATUSES:
+                gap_status = "MISSING_NEW_SECTION"
+
+            try:
+                confidence = max(0.0, min(1.0, float(item.get("ai_confidence", 0.5))))
+            except (TypeError, ValueError):
+                confidence = 0.5
+
+            mapping_id = str(item.get("mapping_id") or "").strip() or f"MAP-{ob_id}"
+            rem_status = str(item.get("remediation_status") or "OPEN").strip().upper()
+            if rem_status not in ("OPEN", "IN_PROGRESS", "PENDING_APPROVAL", "CLOSED"):
+                rem_status = "OPEN"
+
+            proposed_redline = normalize_thai_text(str(item.get("proposed_redline_text") or "")) or None
+            raw_mermaid = str(item.get("proposed_mermaid_code") or "").strip()
+            proposed_mermaid = raw_mermaid if raw_mermaid else None
+
+            conn.execute(
+                """
+                INSERT INTO compliance_mappings (
+                    mapping_id, obligation_id, target_type, target_id, gap_status,
+                    ai_confidence, ai_rationale, human_verified,
+                    proposed_redline_text, proposed_mermaid_code,
+                    remediation_owner, remediation_status, target_close_date, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(mapping_id) DO UPDATE SET
+                    target_type = excluded.target_type,
+                    target_id = excluded.target_id,
+                    gap_status = excluded.gap_status,
+                    ai_confidence = excluded.ai_confidence,
+                    ai_rationale = excluded.ai_rationale,
+                    human_verified = 0,
+                    proposed_redline_text = excluded.proposed_redline_text,
+                    proposed_mermaid_code = excluded.proposed_mermaid_code,
+                    remediation_owner = excluded.remediation_owner,
+                    remediation_status = excluded.remediation_status,
+                    target_close_date = excluded.target_close_date,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    mapping_id,
+                    ob_id,
+                    target_type,
+                    raw_target_id,
+                    gap_status,
+                    round(confidence, 3),
+                    normalize_thai_text(str(item.get("ai_rationale") or "")) or None,
+                    proposed_redline,
+                    proposed_mermaid,
+                    normalize_thai_text(str(item.get("remediation_owner") or "")) or None,
+                    rem_status,
+                    (str(item.get("target_close_date") or "")).strip() or None,
+                ),
+            )
+            saved_ids.append(mapping_id)
+
+            log_audit_event(
+                conn,
+                entity_type="MAPPING",
+                entity_id=mapping_id,
+                action="AI_GAP_ANALYSIS",
+                actor=actor,
+                change_summary=(
+                    f"Saved Dual-Check gap analysis for {ob_id}: "
+                    f"status={gap_status}, target={target_type}:{raw_target_id or 'NONE'}, "
+                    "human_verified=0."
+                ),
+            )
+
+    return {
+        "saved_count": len(saved_ids),
+        "mapping_ids": saved_ids,
+    }
+
