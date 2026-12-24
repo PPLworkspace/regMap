@@ -20,8 +20,8 @@ Instead of tracking policies as static PDF files, RegMap breaks them down into s
 - [x] **Traceability Matrix & Executive Dashboard:** Track compliance rate, open gaps (`Compliant`, `Partial Gap: Text`, `Partial Gap: Flow`, `Missing`), human verification status, and export clean CSV datasets for Power BI.
 
 ### Phase 2: Local Document & Flowchart Ingestion
-- [ ] **PolicyIngest (`.docx` / `.pdf`):** Header/footer cropping, Thai vowel/sara-am normalization, hierarchy-aware clause splitting, and side-by-side human verification UI.
-- [ ] **FlowIngest (`.vsdx` / `.drawio` / PDF):** Direct XML parsing for Visio/Draw.io diagrams and local Vision-Language Model (VLM) extraction with a 3-pane verification interface (Original Image / Mermaid Code / Live Preview).
+- [x] **PolicyIngest (`.docx` / `.pdf`):** Header/footer cropping, Thai vowel/sara-am normalization, hierarchy-aware clause splitting, and side-by-side human verification UI.
+- [x] **FlowIngest (`.vsdx` / `.drawio` / PDF):** Direct XML parsing for Visio/Draw.io diagrams and local Vision-Language Model (VLM) extraction with a 3-pane verification interface (Original Image / Mermaid Code / Live Preview).
 
 ### Phase 3: AI-Assisted Impact Analysis & Redline Export
 - [ ] **Hybrid Retrieval (FTS5 + Local Embeddings):** Match new regulatory obligations against both Policy Clauses and Flow Steps.
