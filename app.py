@@ -1,11 +1,12 @@
-"""RegMap — Local-First Regulatory-to-Policy Mapping & Impact Analyzer (Phase 2).
+"""RegMap — Local-First Regulatory-to-Policy Mapping & Impact Analyzer (Phase 3).
 
-Streamlit 5-tab application:
+Streamlit 6-tab application:
   - Tab 1: Executive Dashboard (Compliance Rate %, Gap Breakdown, Upcoming Annual Reviews)
   - Tab 2: Policy & Flow Explorer (Searchable Clauses, Live Mermaid Renderer, Flow Steps)
-  - Tab 3: Regulatory Mapping Matrix (Filters, Human Verification, Redline Editor, Power BI CSV Export)
+  - Tab 3: Regulatory Mapping Matrix (Filters, Human Verification, Redline Editor, Power BI CSV & Committee Report Export)
   - Tab 4: PolicyIngest (.docx/.pdf parser, PDF margin crop, Scanned PDF detection, Side-by-Side Verification)
   - Tab 5: FlowIngest (.drawio/.vsdx XML & Local VLM extractor, 3-Pane Live Offline Mermaid Verification)
+  - Tab 6: Regulatory Impact Analyzer (Obligation Extractor, Hybrid Retrieval, Dual-Check Gap Engine, Committee Redline Export)
 """
 
 from __future__ import annotations
@@ -23,6 +24,16 @@ import plotly.express as px
 import streamlit as st
 import streamlit.components.v1 as components
 
+from analyzer.gap_engine import (
+    GapAnalysisResult,
+    analyze_regulation_gaps,
+    save_gap_results,
+)
+from analyzer.obligation_extractor import (
+    SAMPLE_REGULATORY_CIRCULAR_TEXT,
+    extract_obligations,
+    save_extracted_regulation,
+)
 from core.db import (
     DEFAULT_DB_PATH,
     PROJECT_ROOT,
@@ -34,12 +45,28 @@ from core.db import (
     get_documents,
     get_flow_steps,
     get_process_flows,
+    get_reg_obligations,
+    get_reg_sources,
     init_db,
     save_verified_flow,
     save_verified_policy,
     update_compliance_mapping,
 )
+from core.llm_client import (
+    DEFAULT_CHAT_MODEL,
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_LOCAL_LLM_BASE_URL,
+    LocalEndpointViolationError,
+    LocalLLMClient,
+    validate_local_endpoint_url,
+)
 from core.seed_mock import seed_database
+from core.vector_store import LocalHybridStore
+from export.committee_report import (
+    compute_mermaid_unified_diff,
+    generate_committee_report_docx_bytes,
+    generate_committee_report_markdown_bytes,
+)
 from export.powerbi_export import export_mappings_to_csv_bytes
 from ingest.flow_parser import (
     DEFAULT_LOCAL_VLM_BASE_URL,
@@ -295,11 +322,11 @@ def compute_review_urgency(next_review_str: str | None) -> tuple[int | None, str
     return days_left, "🟢 On Track"
 
 
-def render_sidebar(summary: dict[str, Any]) -> str:
-    """Render sidebar with local-first status, DB counts, actor setting, and reset control."""
+def render_sidebar(summary: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Render sidebar with local-first status, DB counts, Local AI Settings, and actor."""
     with st.sidebar:
         st.title("🛡️ RegMap")
-        st.caption("Local-First Regulatory-to-Policy Mapping (Phase 2: Local Ingestion)")
+        st.caption("Local-First Regulatory-to-Policy Mapping (Phase 3: AI Impact & Redline)")
 
         st.markdown(
             """
@@ -338,6 +365,88 @@ def render_sidebar(summary: dict[str, Any]) -> str:
             help="Recorded in audit_logs whenever you verify a gap, edit a redline, or ingest a new policy/flow.",
         )
 
+        with st.expander("🤖 Local AI Settings", expanded=False):
+            st.caption(
+                "Local-only OpenAI-compatible runtime (e.g., Ollama). "
+                "Public cloud LLM APIs are strictly blocked."
+            )
+            llm_base_url = st.text_input(
+                "Ollama Base URL",
+                value=st.session_state.get("local_ai_base_url", DEFAULT_LOCAL_LLM_BASE_URL),
+                key="local_ai_base_url",
+                help="Allowed: localhost, 127.0.0.1, private LAN IPs, or REGMAP_ALLOWED_INTERNAL_HOSTS.",
+            )
+            chat_model = st.text_input(
+                "Chat Model",
+                value=st.session_state.get("local_ai_chat_model", DEFAULT_CHAT_MODEL),
+                key="local_ai_chat_model",
+                help="Recommended local models: qwen2.5:7b, typhoon2, llama3.1:8b",
+            )
+            embedding_model = st.text_input(
+                "Embedding Model",
+                value=st.session_state.get("local_ai_embedding_model", DEFAULT_EMBEDDING_MODEL),
+                key="local_ai_embedding_model",
+                help="Recommended local models: bge-m3, nomic-embed-text (auto-falls back to local TF-IDF if offline).",
+            )
+
+            url_valid = True
+            try:
+                validate_local_endpoint_url(llm_base_url)
+            except LocalEndpointViolationError as exc:
+                url_valid = False
+                st.error(f"🚫 {exc}")
+
+            if st.button(
+                "🔌 Test Connection",
+                type="secondary",
+                width="stretch",
+                disabled=not url_valid,
+                key="btn_test_local_ai",
+            ):
+                try:
+                    client = LocalLLMClient(
+                        base_url=llm_base_url,
+                        chat_model=chat_model,
+                        embedding_model=embedding_model,
+                    )
+                    st.session_state["local_ai_health"] = client.check_health(timeout_seconds=3.0)
+                except Exception as exc:
+                    st.error(f"Connection test failed: {exc}")
+
+            health = st.session_state.get("local_ai_health")
+            if health is not None:
+                if health.reachable and health.chat_model_available:
+                    st.success(
+                        f"✅ Reachable ({health.latency_ms:.0f} ms) · Chat model `{health.chat_model}` ready"
+                        + (
+                            f" · Embed `{health.embedding_model}` ready"
+                            if health.embedding_model_available
+                            else f" · Embed `{health.embedding_model}` not installed (TF-IDF fallback active)"
+                        )
+                    )
+                elif health.reachable:
+                    st.warning(
+                        f"⚠️ Server reachable ({health.latency_ms:.0f} ms), but `{health.chat_model}` not found. "
+                        f"Installed: {', '.join(health.available_models[:5]) or 'none'}"
+                    )
+                else:
+                    st.info(
+                        f"🟡 Offline: {health.status_message}"
+                    )
+
+            if st.button(
+                "🔄 Rebuild Hybrid Search Index",
+                type="secondary",
+                width="stretch",
+                key="btn_rebuild_hybrid_idx",
+            ):
+                store = LocalHybridStore(db_path=DEFAULT_DB_PATH)
+                stats = store.rebuild_index()
+                st.success(
+                    f"Indexed {stats['active_clauses_indexed']} ACTIVE clause(s) & "
+                    f"{stats['active_flow_steps_indexed']} ACTIVE flow step(s) (SUPERSEDED excluded)."
+                )
+
         with st.expander("Database Maintenance"):
             st.caption(
                 "Reset and re-populate `data/regmap.db` with synthetic Thai/English banking mock data."
@@ -347,7 +456,13 @@ def render_sidebar(summary: dict[str, Any]) -> str:
                 st.success("Database re-seeded with mock data.")
                 st.rerun()
 
-    return actor.strip() or "Compliance Officer"
+    ai_config = {
+        "base_url": llm_base_url,
+        "chat_model": chat_model,
+        "embedding_model": embedding_model,
+        "url_valid": url_valid,
+    }
+    return (actor.strip() or "Compliance Officer"), ai_config
 
 
 def render_executive_dashboard(summary: dict[str, Any]) -> None:
@@ -686,10 +801,8 @@ def render_policy_and_flow_explorer() -> None:
 
 
 def render_mapping_matrix(actor: str) -> None:
-    """Tab 3: Regulatory Mapping Matrix with Filters, Verification, Redline Editor & CSV Export."""
-    header_col, export_col = st.columns([3, 1.3])
-    with header_col:
-        st.subheader("🧭 Regulatory Mapping Matrix / ตารางเทียบข้อบังคับและวิเคราะห์ช่องว่าง")
+    """Tab 3: Regulatory Mapping Matrix with Filters, Verification, Redline Editor & Exports."""
+    st.subheader("🧭 Regulatory Mapping Matrix / ตารางเทียบข้อบังคับและวิเคราะห์ช่องว่าง")
 
     authorities = get_authorities()
 
@@ -721,19 +834,45 @@ def render_mapping_matrix(actor: str) -> None:
         target_type=target_type_filter,
     )
 
-    # Power BI Export button in top-right header
+    # Export Action Bar: Power BI CSV + Committee Redline Report (.docx & .md)
+    today_stamp = datetime.now().strftime("%Y%m%d")
     export_bytes = export_mappings_to_csv_bytes(rows=filtered_mappings)
-    export_filename = f"regmap_powerbi_export_{datetime.now().strftime('%Y%m%d')}.csv"
-    with export_col:
-        st.write("")
+    docx_bytes = generate_committee_report_docx_bytes(rows=filtered_mappings)
+    md_bytes = generate_committee_report_markdown_bytes(rows=filtered_mappings)
+
+    ex1, ex2, ex3 = st.columns(3)
+    with ex1:
         st.download_button(
             label="📥 Export CSV for Power BI",
             data=export_bytes,
-            file_name=export_filename,
+            file_name=f"regmap_powerbi_export_{today_stamp}.csv",
             mime="text/csv",
             type="primary",
             width="stretch",
+            key="tab3_dl_csv",
             help="Downloads filtered mappings as a flat UTF-8 BOM CSV compatible with Power BI and Thai Excel.",
+        )
+    with ex2:
+        st.download_button(
+            label="📄 Export Committee Report (.docx)",
+            data=docx_bytes,
+            file_name=f"regmap_committee_redline_{today_stamp}.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            type="secondary",
+            width="stretch",
+            key="tab3_dl_docx",
+            help="Generates formal Thai-styled Governance Committee Redline Report (.docx) with Flowchart Appendix.",
+        )
+    with ex3:
+        st.download_button(
+            label="📝 Export Committee Report (.md)",
+            data=md_bytes,
+            file_name=f"regmap_committee_redline_{today_stamp}.md",
+            mime="text/markdown",
+            type="secondary",
+            width="stretch",
+            key="tab3_dl_md",
+            help="Generates GitHub-Flavored Markdown Committee Redline Report with Mermaid diffs.",
         )
 
     st.caption(f"Showing **{len(filtered_mappings)}** regulatory mapping(s)")
@@ -1739,6 +1878,662 @@ def render_flow_ingest(actor: str) -> None:
             st.error(f"Failed to save flowchart: {exc}")
 
 
+def _build_local_llm_client(ai_config: dict[str, Any]) -> LocalLLMClient | None:
+    """Instantiate LocalLLMClient from sidebar AI config if URL passes Local-Only Guard."""
+    if not ai_config.get("url_valid", False):
+        return None
+    try:
+        return LocalLLMClient(
+            base_url=ai_config["base_url"],
+            chat_model=ai_config["chat_model"],
+            embedding_model=ai_config["embedding_model"],
+            temperature=0.1,
+        )
+    except LocalEndpointViolationError:
+        return None
+
+
+def _working_results_to_report_rows(
+    results: list[GapAnalysisResult],
+    reg_source: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Convert in-memory GapAnalysisResult objects into Committee Report row dicts."""
+    rs = reg_source or {}
+    rows: list[dict[str, Any]] = []
+    for r in results:
+        hit_map = {h["item_id"]: h for h in (r.retrieved_clauses + r.retrieved_flow_steps)}
+        matched = hit_map.get(r.target_id or "")
+        meta = (matched or {}).get("metadata", {})
+        rows.append(
+            {
+                "mapping_id": f"MAP-{r.obligation_id}",
+                "obligation_id": r.obligation_id,
+                "reg_source_id": rs.get("reg_source_id", ""),
+                "authority": rs.get("authority", ""),
+                "reg_ref_number": rs.get("ref_number", ""),
+                "reg_title": rs.get("title", ""),
+                "reg_effective_date": rs.get("effective_date", ""),
+                "compliance_deadline": rs.get("compliance_deadline", r.target_close_date or ""),
+                "section_ref": r.section_ref,
+                "obligation_text": r.obligation_text,
+                "requirement_level": r.requirement_level,
+                "expected_sla": r.expected_sla,
+                "domain_tag": r.domain_tag,
+                "target_type": r.target_type,
+                "target_id": r.target_id,
+                "target_label": r.target_label,
+                "target_doc_title": meta.get("doc_title", ""),
+                "policy_domain": meta.get("domain", r.domain_tag),
+                "clause_section": meta.get("parent_section", ""),
+                "current_clause_text": meta.get("clause_text", r.current_reference_text),
+                "target_flow_name": meta.get("flow_name", ""),
+                "current_mermaid_code": r.current_mermaid_code or meta.get("mermaid_code", ""),
+                "flow_actor_role": meta.get("actor_role", ""),
+                "flow_action_desc": meta.get("action_desc", ""),
+                "flow_sla_timeframe": meta.get("sla_timeframe", ""),
+                "flow_decision_condition": meta.get("decision_condition", ""),
+                "gap_status": r.gap_status,
+                "ai_confidence": r.ai_confidence,
+                "ai_rationale": r.ai_rationale,
+                "human_verified": 0,
+                "proposed_redline_text": r.proposed_redline_text,
+                "proposed_mermaid_code": r.proposed_mermaid_code,
+                "remediation_owner": r.remediation_owner,
+                "remediation_status": "CLOSED" if r.gap_status == "COMPLIANT" else "OPEN",
+                "target_close_date": r.target_close_date,
+            }
+        )
+    return rows
+
+
+def render_regulatory_impact_analyzer(actor: str, ai_config: dict[str, Any]) -> None:
+    """Tab 6: Regulatory Impact Analyzer — 3-step Obligation -> Dual-Check Gap -> Committee Redline Export."""
+    st.subheader("🔍 Regulatory Impact Analyzer / วิเคราะห์ผลกระทบประกาศและร่างแก้ไขนโยบาย")
+    st.caption(
+        "End-to-end local-first workflow: Extract regulatory obligations -> Hybrid Retrieval (FTS5 + Local Embeddings/TF-IDF RRF) "
+        "on ACTIVE Clauses & Flows -> Dual-Check Gap Analysis (Policy Text + Flow SLA/Role) -> Committee Redline Report (.docx & .md)."
+    )
+
+    if st.session_state.get("tab6_flash"):
+        st.success(st.session_state.pop("tab6_flash"))
+
+    # =========================================================================
+    # STEP 1: Input/Upload New Regulator Circular + Metadata -> Extract & Save
+    # =========================================================================
+    st.markdown("### Step 1: Regulatory Circular Input & Obligation Breakdown")
+
+    src_col, mode_col = st.columns([1.4, 1.6])
+    with src_col:
+        input_method = st.radio(
+            "Input Method",
+            options=["Paste Regulatory Text", "Upload Circular (.pdf / .docx)"],
+            horizontal=True,
+            key="tab6_input_method",
+        )
+    with mode_col:
+        use_local_llm = st.checkbox(
+            f"Use Local LLM (`{ai_config['chat_model']}` @ `{ai_config['base_url']}`) when reachable",
+            value=True,
+            key="tab6_use_local_llm",
+            help="Automatically falls back to the deterministic Thai/English heuristic engine when Ollama is offline.",
+        )
+
+    pasted_text = ""
+    uploaded_bytes: bytes | None = None
+    uploaded_name: str | None = None
+    pdf_top_crop = 0.0
+    pdf_bot_crop = 0.0
+
+    if input_method == "Paste Regulatory Text":
+        btn_col, hint_col = st.columns([1.2, 2.5])
+        with btn_col:
+            if st.button(
+                "🧪 Load Sample BoT/NCSA Circular",
+                type="secondary",
+                width="stretch",
+                key="tab6_load_sample_btn",
+            ):
+                st.session_state["tab6_pasted_circular"] = SAMPLE_REGULATORY_CIRCULAR_TEXT
+                st.rerun()
+        with hint_col:
+            st.caption(
+                "Synthetic Thai/English BoT & NCSA circular covering CII 2-hour notification, "
+                "Phishing-Resistant MFA, Cloud BYOK, Third-Party SLA, and AI Security/SBOM."
+            )
+
+        pasted_text = st.text_area(
+            "Regulatory Circular / Announcement Text (Thai or English)",
+            value=st.session_state.get("tab6_pasted_circular", ""),
+            height=190,
+            key="tab6_pasted_circular",
+            placeholder="วางข้อความประกาศ/หนังสือเวียน ธปท., สกมช., PDPC หรือ ISO/IEC 27001 ที่นี่...",
+        )
+    else:
+        reg_file = st.file_uploader(
+            "Upload Regulatory Circular (.pdf or .docx)",
+            type=["pdf", "docx"],
+            key="tab6_reg_file_uploader",
+            help="Parsed 100% locally via PolicyIngest normalization (Thai sara-am cleanup).",
+        )
+        if reg_file is not None:
+            uploaded_bytes = reg_file.getvalue()
+            uploaded_name = reg_file.name
+            if uploaded_name.lower().endswith(".pdf"):
+                c_tc, c_bc = st.columns(2)
+                with c_tc:
+                    pdf_top_crop = float(
+                        st.slider("Top Margin Crop (%)", 0, 30, 5, key="tab6_pdf_top_crop")
+                    )
+                with c_bc:
+                    pdf_bot_crop = float(
+                        st.slider("Bottom Margin Crop (%)", 0, 30, 5, key="tab6_pdf_bot_crop")
+                    )
+
+    if st.button(
+        "✨ Extract Regulatory Obligations",
+        type="primary",
+        key="tab6_btn_extract",
+    ):
+        has_input = bool(pasted_text.strip()) if input_method == "Paste Regulatory Text" else (uploaded_bytes is not None)
+        if not has_input:
+            st.warning("Please paste regulatory text, load the sample circular, or upload a `.pdf`/`.docx` file first.")
+        else:
+            llm_client = _build_local_llm_client(ai_config) if use_local_llm else None
+            with st.spinner("Extracting atomic regulatory obligations locally..."):
+                try:
+                    ext_res = extract_obligations(
+                        raw_text=pasted_text if input_method == "Paste Regulatory Text" else None,
+                        file_bytes=uploaded_bytes,
+                        filename=uploaded_name,
+                        llm_client=llm_client,
+                        use_llm=use_local_llm and llm_client is not None,
+                        top_crop_pct=pdf_top_crop,
+                        bottom_crop_pct=pdf_bot_crop,
+                    )
+                    st.session_state["tab6_extract_result"] = ext_res
+                    st.session_state["tab6_extract_rev"] = st.session_state.get("tab6_extract_rev", 0) + 1
+                    st.session_state["tab6_obs_work"] = [o.to_dict() for o in ext_res.obligations]
+                except Exception as exc:
+                    st.error(f"Obligation extraction failed: {exc}")
+
+    ext_res = st.session_state.get("tab6_extract_result")
+    if ext_res is not None:
+        ext_rev = st.session_state.get("tab6_extract_rev", 0)
+        mode_badge = (
+            "🤖 Local LLM" if ext_res.extraction_mode == "local_llm" else "⚡ Offline Thai/EN Heuristic"
+        )
+        st.info(
+            f"**Extraction Mode:** {mode_badge} · **Extracted Obligations:** {len(ext_res.obligations)} · "
+            f"**Source:** `{ext_res.source_name}`"
+        )
+        for w in ext_res.warnings:
+            st.warning(w)
+
+        inferred = ext_res.inferred_metadata
+        m1, m2, m3, m4 = st.columns([1.2, 1.0, 1.4, 2.0])
+        with m1:
+            reg_id_val = st.text_input(
+                "Reg Source ID *",
+                value=inferred.get("reg_source_id", "BOT-2569-NEW"),
+                key=f"tab6_reg_id_{ext_rev}",
+            )
+        with m2:
+            auth_val = st.text_input(
+                "Authority *",
+                value=inferred.get("authority", "BoT"),
+                key=f"tab6_auth_{ext_rev}",
+            )
+        with m3:
+            ref_val = st.text_input(
+                "Ref Number",
+                value=inferred.get("ref_number", ""),
+                key=f"tab6_ref_{ext_rev}",
+            )
+        with m4:
+            title_val = st.text_input(
+                "Regulation Title *",
+                value=inferred.get("title", ""),
+                key=f"tab6_title_{ext_rev}",
+            )
+
+        d1, d2, d3 = st.columns(3)
+        with d1:
+            pub_val = st.text_input(
+                "Published Date (YYYY-MM-DD)",
+                value=inferred.get("published_date", date.today().isoformat()),
+                key=f"tab6_pub_{ext_rev}",
+            )
+        with d2:
+            eff_val = st.text_input(
+                "Effective Date (YYYY-MM-DD)",
+                value=inferred.get("effective_date", date.today().isoformat()),
+                key=f"tab6_eff_{ext_rev}",
+            )
+        with d3:
+            dl_val = st.text_input(
+                "Compliance Deadline (YYYY-MM-DD)",
+                value=inferred.get("compliance_deadline", (date.today() + timedelta(days=90)).isoformat()),
+                key=f"tab6_dl_{ext_rev}",
+            )
+
+        obs_work = st.session_state.get("tab6_obs_work", [])
+        obs_df = pd.DataFrame(
+            obs_work
+            if obs_work
+            else [
+                {
+                    "section_ref": "ข้อ 1",
+                    "obligation_text": "",
+                    "requirement_level": "MANDATORY",
+                    "expected_sla": "",
+                    "domain_tag": "InfoSec",
+                }
+            ]
+        )
+        edited_obs_df = st.data_editor(
+            obs_df[
+                ["section_ref", "obligation_text", "requirement_level", "expected_sla", "domain_tag"]
+            ],
+            num_rows="dynamic",
+            width="stretch",
+            key=f"tab6_obs_editor_{ext_rev}",
+            column_config={
+                "section_ref": st.column_config.TextColumn("Section Ref", width="small"),
+                "obligation_text": st.column_config.TextColumn("Obligation Text", width="large"),
+                "requirement_level": st.column_config.SelectboxColumn(
+                    "Requirement Level",
+                    options=["MANDATORY", "RECOMMENDED"],
+                    width="small",
+                ),
+                "expected_sla": st.column_config.TextColumn("Expected SLA", width="medium"),
+                "domain_tag": st.column_config.TextColumn("Domain Tag", width="small"),
+            },
+        )
+
+        if st.button(
+            "💾 Confirm & Save Regulatory Source + Obligations to DB",
+            type="primary",
+            key=f"tab6_save_reg_{ext_rev}",
+        ):
+            try:
+                records = edited_obs_df.fillna("").to_dict(orient="records")
+                saved_reg = save_extracted_regulation(
+                    metadata={
+                        "reg_source_id": reg_id_val,
+                        "authority": auth_val,
+                        "ref_number": ref_val,
+                        "title": title_val,
+                        "published_date": pub_val,
+                        "effective_date": eff_val,
+                        "compliance_deadline": dl_val,
+                    },
+                    obligations=records,
+                    actor=actor,
+                    db_path=DEFAULT_DB_PATH,
+                )
+                st.session_state["tab6_selected_reg_source_id"] = saved_reg["reg_source_id"]
+                st.session_state["tab6_flash"] = (
+                    f"Saved regulatory source `{saved_reg['reg_source_id']}` ({saved_reg['authority']}) "
+                    f"with {saved_reg['obligation_count']} obligation(s) to `data/regmap.db`. "
+                    "Proceed to Step 2 below to run Dual-Check Impact Analysis."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Failed to save regulatory obligations: {exc}")
+
+    st.divider()
+
+    # =========================================================================
+    # STEP 2: Dual-Check Impact Analysis & Redline / Mermaid Review
+    # =========================================================================
+    st.markdown("### Step 2: Dual-Check Impact Analysis (Policy Clauses + Flow Steps)")
+
+    reg_sources = get_reg_sources(db_path=DEFAULT_DB_PATH)
+    if not reg_sources:
+        st.info("No regulatory sources saved yet. Complete Step 1 above or seed mock data from the sidebar.")
+        return
+
+    reg_by_id = {rs["reg_source_id"]: rs for rs in reg_sources}
+    reg_ids = list(reg_by_id.keys())
+    default_reg_id = st.session_state.get("tab6_selected_reg_source_id")
+    default_idx = reg_ids.index(default_reg_id) if default_reg_id in reg_ids else 0
+
+    sel_col, run_col = st.columns([2.4, 1.2])
+    with sel_col:
+        selected_reg_id = st.selectbox(
+            "Select Saved Regulatory Source to Analyze",
+            options=reg_ids,
+            index=default_idx,
+            format_func=lambda rid: (
+                f"{rid} | {reg_by_id[rid]['authority']} — {reg_by_id[rid]['title']} "
+                f"({reg_by_id[rid]['obligation_count']} obs, {reg_by_id[rid]['mapping_count']} mapped)"
+            ),
+            key="tab6_reg_selector",
+        )
+        st.session_state["tab6_selected_reg_source_id"] = selected_reg_id
+    with run_col:
+        st.write("")
+        run_analysis = st.button(
+            "⚡ Run Dual-Check Impact Analysis",
+            type="primary",
+            width="stretch",
+            key="tab6_btn_run_dual_check",
+        )
+
+    if run_analysis:
+        llm_client = _build_local_llm_client(ai_config) if use_local_llm else None
+        with st.spinner(
+            "Running Hybrid Retrieval (FTS5 + Semantic RRF on ACTIVE records) & Dual-Check Gap Analysis..."
+        ):
+            try:
+                gap_results = analyze_regulation_gaps(
+                    reg_source_id=selected_reg_id,
+                    db_path=DEFAULT_DB_PATH,
+                    llm_client=llm_client,
+                    use_llm=use_local_llm and llm_client is not None,
+                    use_ollama_embeddings=use_local_llm and llm_client is not None,
+                    top_k_clauses=4,
+                    top_k_flow_steps=4,
+                )
+                st.session_state["tab6_gap_results"] = gap_results
+                st.session_state["tab6_gap_reg_id"] = selected_reg_id
+                st.session_state["tab6_gap_rev"] = st.session_state.get("tab6_gap_rev", 0) + 1
+            except Exception as exc:
+                st.error(f"Dual-Check Impact Analysis failed: {exc}")
+
+    active_results: list[GapAnalysisResult] = (
+        st.session_state.get("tab6_gap_results", [])
+        if st.session_state.get("tab6_gap_reg_id") == selected_reg_id
+        else []
+    )
+
+    if active_results:
+        # Summary KPI row
+        total_r = len(active_results)
+        text_gaps = sum(1 for r in active_results if r.gap_status == "PARTIAL_GAP_TEXT")
+        flow_gaps = sum(1 for r in active_results if r.gap_status == "PARTIAL_GAP_FLOW")
+        missing_gaps = sum(
+            1 for r in active_results if r.gap_status in ("MISSING_NEW_SECTION", "MISSING_NEW_POLICY")
+        )
+        compliant_r = sum(1 for r in active_results if r.gap_status == "COMPLIANT")
+
+        g1, g2, g3, g4, g5 = st.columns(5)
+        g1.metric("Obligations Analyzed", total_r)
+        g2.metric("Policy Text Gaps", text_gaps)
+        g3.metric("Flow SLA/Role Gaps", flow_gaps)
+        g4.metric("Missing Policy/Section", missing_gaps)
+        g5.metric("Compliant", compliant_r)
+
+        backends = sorted({f"{r.analysis_mode} / {r.semantic_backend}" for r in active_results})
+        st.caption(f"Engine Diagnostics: `{', '.join(backends)}` · All saved gaps enforce `human_verified = 0`.")
+
+        # Ranked Impact Overview Table
+        overview_rows = [
+            {
+                "Obligation ID": r.obligation_id,
+                "Section": r.section_ref,
+                "Domain": r.domain_tag,
+                "Expected SLA": r.expected_sla or "-",
+                "Gap Status": GAP_STATUS_LABELS.get(r.gap_status, r.gap_status),
+                "Target Type": r.target_type,
+                "Target Reference": r.target_label,
+                "AI Conf.": f"{r.ai_confidence * 100:.0f}%",
+                "Owner": r.remediation_owner,
+            }
+            for r in active_results
+        ]
+        st.dataframe(pd.DataFrame(overview_rows), width="stretch", hide_index=True)
+
+        # Detailed Interactive Inspector + Redline & Mermaid Diff Editor
+        st.markdown("#### 🔎 Inspect Hybrid Matches, Edit Redline & Preview Flow Diff")
+        gap_rev = st.session_state.get("tab6_gap_rev", 0)
+        res_by_ob = {r.obligation_id: r for r in active_results}
+        chosen_ob_id = st.selectbox(
+            "Select Obligation to Inspect & Edit",
+            options=list(res_by_ob.keys()),
+            format_func=lambda oid: (
+                f"{oid} ({res_by_ob[oid].section_ref}) | "
+                f"{GAP_STATUS_LABELS.get(res_by_ob[oid].gap_status, res_by_ob[oid].gap_status)} | "
+                f"{res_by_ob[oid].target_label}"
+            ),
+            key=f"tab6_inspect_ob_{gap_rev}",
+        )
+        cur_item = res_by_ob[chosen_ob_id]
+
+        insp_left, insp_right = st.columns([1.05, 1.25], gap="medium")
+        with insp_left:
+            st.markdown(
+                f"**{cur_item.section_ref}** (`{cur_item.requirement_level}` · `{cur_item.domain_tag}`)"
+            )
+            st.info(cur_item.obligation_text)
+            if cur_item.expected_sla:
+                st.caption(f"⏱️ **Extracted Regulatory SLA:** `{cur_item.expected_sla}`")
+            st.markdown(
+                f"{status_badge_html(cur_item.gap_status)} &nbsp; "
+                f"**AI Confidence:** `{cur_item.ai_confidence * 100:.0f}%`",
+                unsafe_allow_html=True,
+            )
+            st.caption(f"**Dual-Check Rationale:** {cur_item.ai_rationale}")
+
+            with st.expander(
+                f"📚 Top-{len(cur_item.retrieved_clauses)} ACTIVE Policy Clauses (Hybrid RRF)",
+                expanded=True,
+            ):
+                if cur_item.retrieved_clauses:
+                    c_rows = [
+                        {
+                            "Clause ID": h["item_id"],
+                            "Policy": f"{h['metadata'].get('doc_code', '')} §{h['metadata'].get('clause_number', '')}",
+                            "RRF": h["rrf_score"],
+                            "Sem": h["semantic_score"],
+                            "FTS": h["fts_rank"] or "-",
+                            "Excerpt": h["snippet"][:120],
+                        }
+                        for h in cur_item.retrieved_clauses
+                    ]
+                    st.dataframe(pd.DataFrame(c_rows), width="stretch", hide_index=True)
+                else:
+                    st.caption("No matching ACTIVE policy clauses found.")
+
+            with st.expander(
+                f"🔀 Top-{len(cur_item.retrieved_flow_steps)} ACTIVE Flow Steps (Hybrid RRF)",
+                expanded=(cur_item.gap_status == "PARTIAL_GAP_FLOW"),
+            ):
+                if cur_item.retrieved_flow_steps:
+                    f_rows = [
+                        {
+                            "Step ID": h["item_id"],
+                            "Role": h["metadata"].get("actor_role") or "-",
+                            "SLA": h["metadata"].get("sla_timeframe") or "-",
+                            "RRF": h["rrf_score"],
+                            "Action": str(h["metadata"].get("action_desc") or "")[:95],
+                        }
+                        for h in cur_item.retrieved_flow_steps
+                    ]
+                    st.dataframe(pd.DataFrame(f_rows), width="stretch", hide_index=True)
+                else:
+                    st.caption("No matching ACTIVE flow steps found.")
+
+        with insp_right:
+            st.markdown("**✏️ Edit Assessment, Proposed Redline & Proposed Flow**")
+            with st.form(key=f"tab6_edit_form_{chosen_ob_id}_{gap_rev}"):
+                ec1, ec2, ec3 = st.columns(3)
+                with ec1:
+                    ed_gap_status = st.selectbox(
+                        "Gap Status",
+                        options=GAP_STATUS_ORDER,
+                        index=GAP_STATUS_ORDER.index(cur_item.gap_status)
+                        if cur_item.gap_status in GAP_STATUS_ORDER
+                        else 1,
+                        format_func=lambda s: GAP_STATUS_LABELS.get(s, s),
+                    )
+                with ec2:
+                    ed_owner = st.text_input("Remediation Owner", value=cur_item.remediation_owner)
+                with ec3:
+                    ed_target_date = st.text_input(
+                        "Target Close Date",
+                        value=cur_item.target_close_date or "",
+                    )
+
+                ed_redline = st.text_area(
+                    "Proposed Redline Text / ร่างข้อความแก้ไขนโยบายหรือขั้นตอน",
+                    value=cur_item.proposed_redline_text or "",
+                    height=130,
+                )
+
+                ed_mermaid = st.text_area(
+                    "Proposed Mermaid Flowchart Code (for Flow Updates)",
+                    value=cur_item.proposed_mermaid_code or "",
+                    height=150,
+                    placeholder="flowchart TD\n    S1[...] --> S2[...]",
+                )
+
+                if st.form_submit_button("✅ Apply Edits to This Obligation", type="secondary"):
+                    cur_item.gap_status = ed_gap_status
+                    cur_item.remediation_owner = ed_owner.strip() or cur_item.remediation_owner
+                    cur_item.target_close_date = ed_target_date.strip() or None
+                    cur_item.proposed_redline_text = ed_redline.strip()
+                    cur_item.proposed_mermaid_code = ed_mermaid.strip() or None
+                    st.success(f"Updated working impact assessment for `{chosen_ob_id}`.")
+                    st.rerun()
+
+        # Live Side-by-Side Offline Mermaid Diff Preview when a Flow is involved
+        if cur_item.current_mermaid_code or cur_item.proposed_mermaid_code:
+            st.markdown("##### 🔀 Live Side-by-Side Offline Mermaid Flow Diff")
+            diff_left, diff_right = st.columns(2)
+            with diff_left:
+                st.caption("Current Flowchart (`ACTIVE`)")
+                if cur_item.current_mermaid_code:
+                    cur_hash = hashlib.md5(cur_item.current_mermaid_code.encode("utf-8")).hexdigest()[:8]
+                    render_mermaid(
+                        cur_item.current_mermaid_code,
+                        height=460,
+                        element_id=f"tab6_cur_{chosen_ob_id}_{cur_hash}",
+                    )
+                else:
+                    st.info("No current Mermaid diagram linked.")
+            with diff_right:
+                st.caption("Proposed Flowchart Update")
+                if cur_item.proposed_mermaid_code:
+                    prop_hash = hashlib.md5(cur_item.proposed_mermaid_code.encode("utf-8")).hexdigest()[:8]
+                    render_mermaid(
+                        cur_item.proposed_mermaid_code,
+                        height=460,
+                        element_id=f"tab6_prop_{chosen_ob_id}_{prop_hash}",
+                    )
+                else:
+                    st.info("No proposed Mermaid change for this obligation.")
+
+            if cur_item.current_mermaid_code and cur_item.proposed_mermaid_code:
+                with st.expander("View Unified Mermaid Line Diff"):
+                    st.code(
+                        compute_mermaid_unified_diff(
+                            cur_item.current_mermaid_code,
+                            cur_item.proposed_mermaid_code,
+                        ),
+                        language="diff",
+                    )
+
+        st.write("")
+        if st.button(
+            f"💾 Save All {len(active_results)} Impact Result(s) to compliance_mappings (human_verified = 0)",
+            type="primary",
+            width="stretch",
+            key=f"tab6_save_mappings_{selected_reg_id}_{gap_rev}",
+        ):
+            try:
+                saved_batch = save_gap_results(
+                    results=active_results,
+                    actor=actor,
+                    db_path=DEFAULT_DB_PATH,
+                )
+                st.session_state["tab6_flash"] = (
+                    f"Saved {saved_batch['saved_count']} Dual-Check gap mapping(s) to `compliance_mappings` "
+                    "with `human_verified = 0` (Pending Officer Review in Tab 3) and logged `AI_GAP_ANALYSIS` audit trail."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Failed to save compliance mappings: {exc}")
+
+    st.divider()
+
+    # =========================================================================
+    # STEP 3: One-Click Committee-Ready Redline Export (.docx & .md)
+    # =========================================================================
+    st.markdown("### Step 3: Committee-Ready Redline Report Export (`.docx` & `.md`)")
+
+    saved_reg_mappings = get_compliance_mappings(
+        db_path=DEFAULT_DB_PATH,
+        reg_source_id=selected_reg_id,
+    )
+    if saved_reg_mappings:
+        report_rows = saved_reg_mappings
+        report_source_note = (
+            f"Exporting **{len(report_rows)}** saved compliance mapping(s) from `data/regmap.db` "
+            f"for `{selected_reg_id}`."
+        )
+    elif active_results:
+        report_rows = _working_results_to_report_rows(
+            active_results,
+            reg_by_id.get(selected_reg_id),
+        )
+        report_source_note = (
+            f"Previewing **{len(report_rows)}** unsaved working result(s) for `{selected_reg_id}` "
+            "(click **Save All Impact Results** in Step 2 to persist to SQLite)."
+        )
+    else:
+        report_rows = []
+        report_source_note = (
+            f"No saved compliance mappings found for `{selected_reg_id}` yet. "
+            "Run Step 2 above to generate impact results."
+        )
+
+    st.caption(report_source_note)
+
+    if report_rows:
+        safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", selected_reg_id)
+        stamp = datetime.now().strftime("%Y%m%d")
+        reg_meta = reg_by_id.get(selected_reg_id, {})
+        rep_title = (
+            f"Governance Committee Redline Review — {reg_meta.get('authority', '')} "
+            f"{reg_meta.get('ref_number') or selected_reg_id}"
+        ).strip()
+
+        docx_payload = generate_committee_report_docx_bytes(
+            rows=report_rows,
+            report_title=rep_title,
+        )
+        md_payload = generate_committee_report_markdown_bytes(
+            rows=report_rows,
+            report_title=rep_title,
+        )
+
+        dl1, dl2 = st.columns(2)
+        with dl1:
+            st.download_button(
+                label="📄 Download Committee Redline Report (.docx)",
+                data=docx_payload,
+                file_name=f"Committee_Redline_{safe_slug}_{stamp}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                type="primary",
+                width="stretch",
+                key=f"tab6_dl_docx_{safe_slug}",
+            )
+        with dl2:
+            st.download_button(
+                label="📝 Download Committee Redline Report (.md)",
+                data=md_payload,
+                file_name=f"Committee_Redline_{safe_slug}_{stamp}.md",
+                mime="text/markdown",
+                type="secondary",
+                width="stretch",
+                key=f"tab6_dl_md_{safe_slug}",
+            )
+
+        with st.expander("👁️ Preview Markdown Committee Report", expanded=False):
+            st.markdown(md_payload.decode("utf-8"))
+
+
 def main() -> None:
     st.set_page_config(
         page_title="RegMap — Regulatory-to-Policy Mapping",
@@ -1750,7 +2545,7 @@ def main() -> None:
     # Ensure database schema exists on startup
     init_db(db_path=DEFAULT_DB_PATH, reset=False)
     summary = get_database_summary(db_path=DEFAULT_DB_PATH)
-    actor = render_sidebar(summary)
+    actor, ai_config = render_sidebar(summary)
 
     st.title("🛡️ RegMap — Regulatory-to-Policy Mapping & Impact Analyzer")
     st.caption(
@@ -1766,13 +2561,14 @@ def main() -> None:
             seed_database(db_path=DEFAULT_DB_PATH, reset=True)
             st.rerun()
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         [
             "📊 Executive Dashboard",
             "📚 Policy & Flow Explorer",
             "🧭 Regulatory Mapping Matrix",
             "📥 PolicyIngest",
             "🔀 FlowIngest",
+            "🔍 Regulatory Impact Analyzer",
         ]
     )
 
@@ -1786,6 +2582,8 @@ def main() -> None:
         render_policy_ingest(actor=actor)
     with tab5:
         render_flow_ingest(actor=actor)
+    with tab6:
+        render_regulatory_impact_analyzer(actor=actor, ai_config=ai_config)
 
 
 if __name__ == "__main__":

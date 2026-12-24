@@ -24,9 +24,9 @@ Instead of tracking policies as static PDF files, RegMap breaks them down into s
 - [x] **FlowIngest (`.vsdx` / `.drawio` / PDF):** Direct XML parsing for Visio/Draw.io diagrams and local Vision-Language Model (VLM) extraction with a 3-pane verification interface (Original Image / Mermaid Code / Live Preview).
 
 ### Phase 3: AI-Assisted Impact Analysis & Redline Export
-- [ ] **Hybrid Retrieval (FTS5 + Local Embeddings):** Match new regulatory obligations against both Policy Clauses and Flow Steps.
-- [ ] **Dual-Check Gap Engine:** Detect both textual policy gaps and procedural SLA/role mismatches using local LLMs (e.g., Ollama).
-- [ ] **Committee-Ready Redline Export:** Generate side-by-side *Current vs. Proposed* comparison tables (`.docx` / `.md`) with regulatory references.
+- [x] **Hybrid Retrieval (FTS5 + Local Embeddings):** Match new regulatory obligations against both ACTIVE Policy Clauses and Flow Steps using SQLite FTS5 + local Ollama embeddings (with offline TF-IDF fallback) combined via Reciprocal Rank Fusion (RRF).
+- [x] **Dual-Check Gap Engine:** Detect both textual policy gaps and procedural SLA/role mismatches using local-only OpenAI-compatible LLMs (Ollama) with deterministic offline fallback and `human_verified = 0` enforcement.
+- [x] **Committee-Ready Redline Export:** Generate side-by-side *Current vs. Proposed* comparison tables (`.docx` / `.md`) with regulatory references and Flowchart Change Appendix (Mermaid diff).
 
 ---
 
@@ -51,19 +51,20 @@ flowchart LR
 regmap/
 ├── GEMINI.md                   # Agentic coding rules & local-first guardrails
 ├── schema.sql                  # SQLite database schema (8 tables)
-├── app.py                      # Streamlit main application
+├── app.py                      # Streamlit main application (6 tabs)
 ├── core/
-│   ├── db.py                   # Database connection & initialization
+│   ├── db.py                   # Database connection, immutable versioning & CRUD
+│   ├── llm_client.py           # Local-only OpenAI/Ollama client & URL guard (Phase 3)
 │   ├── seed_mock.py            # Realistic Thai/English mock data generator
-│   └── vector_store.py         # Local hybrid search (Phase 3)
+│   └── vector_store.py         # Local hybrid search: FTS5 + Embeddings + RRF (Phase 3)
 ├── ingest/
 │   ├── policy_parser.py        # Policy .docx/.pdf clause parser (Phase 2)
 │   └── flow_parser.py          # Flowchart XML/VLM to Mermaid parser (Phase 2)
 ├── analyzer/
 │   ├── obligation_extractor.py # Regulatory breakdown engine (Phase 3)
-│   └── gap_engine.py           # Clause & Flow gap analyzer (Phase 3)
+│   └── gap_engine.py           # Dual-Check Clause & Flow gap analyzer (Phase 3)
 ├── export/
-│   ├── committee_report.py     # Redline report generator
+│   ├── committee_report.py     # Committee Redline report generator (.docx / .md)
 │   └── powerbi_export.py       # Flat CSV/Excel exporter
 └── data/                       # Local-only database & raw assets (gitignored)
 ```
