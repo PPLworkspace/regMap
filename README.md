@@ -14,10 +14,10 @@ Instead of tracking policies as static PDF files, RegMap breaks them down into s
 ## Key Capabilities & Roadmap
 
 ### Phase 1: Policy, Flow & Mapping Core (MVP)
-- [ ] **Local-First SQLite Storage:** Structured 8-table schema with **Immutable Versioning** (`DRAFT` / `ACTIVE` / `SUPERSEDED`) for full auditability.
-- [ ] **Policy Clause Inventory:** Manage internal policies broken down into clause-level records with parent section hierarchy and annual review tracking.
-- [ ] **Flow-as-Code Explorer:** Render internal procedure flowcharts via `Mermaid.js` alongside structured step tables (`actor_role`, `sla_timeframe`, `decision_condition`).
-- [ ] **Traceability Matrix & Executive Dashboard:** Track compliance rate, open gaps (`Compliant`, `Partial Gap: Text`, `Partial Gap: Flow`, `Missing`), human verification status, and export clean CSV datasets for Power BI.
+- [x] **Local-First SQLite Storage:** Structured 8-table schema with **Immutable Versioning** (`DRAFT` / `ACTIVE` / `SUPERSEDED`) for full auditability.
+- [x] **Policy Clause Inventory:** Manage internal policies broken down into clause-level records with parent section hierarchy and annual review tracking.
+- [x] **Flow-as-Code Explorer:** Render internal procedure flowcharts via `Mermaid.js` alongside structured step tables (`actor_role`, `sla_timeframe`, `decision_condition`).
+- [x] **Traceability Matrix & Executive Dashboard:** Track compliance rate, open gaps (`Compliant`, `Partial Gap: Text`, `Partial Gap: Flow`, `Missing`), human verification status, and export clean CSV datasets for Power BI.
 
 ### Phase 2: Local Document & Flowchart Ingestion
 - [ ] **PolicyIngest (`.docx` / `.pdf`):** Header/footer cropping, Thai vowel/sara-am normalization, hierarchy-aware clause splitting, and side-by-side human verification UI.
